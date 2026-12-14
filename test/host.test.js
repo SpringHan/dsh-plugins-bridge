@@ -13,9 +13,14 @@ const { apply } = await import('../index.js');
 
 /** A route handler that echoes the request line it received. */
 function echoRoute(payload) {
-  return async (req, res) => {
+  return async (req, res, peer) => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ...payload, url: req.url, method: req.method }));
+    res.end(JSON.stringify({
+      ...payload,
+      url: req.url,
+      method: req.method,
+      peer: peer?.principal?.kind ?? null,
+    }));
   };
 }
 
@@ -55,6 +60,7 @@ function fakeHost(options = {}) {
   seed({ kind: 'exact', path: '/dsh-session-manager/delete', handler: bodyRoute() });
   seed({ kind: 'prefix', path: '/mcp-manager-plus', handler: echoRoute({ source: 'mcp' }) });
   seed({ kind: 'exact', path: '/dsh-whale/balance.json', handler: echoRoute({ source: 'whale' }) });
+  for (const route of options.extraRoutes ?? []) seed(route);
 
   add({
     id: '@scope/plugin#things/list',
@@ -148,9 +154,6 @@ function fakeHost(options = {}) {
       },
     },
     connection: {
-      requestRejection() {
-        return options.managementRejection;
-      },
       createPeer(options) {
         const peer = { principal: options.principal, async dispose() {} };
         peers.push(peer);
@@ -184,7 +187,7 @@ function fakeHost(options = {}) {
   assert.equal(routes.length, 1);
   assert.equal(routes[0].path, '/plugins-bridge');
   assert.equal(routes[0].kind, 'prefix');
-  return { handler: routes[0].handler, calls, peers, descriptors };
+  return { handler: routes[0].handler, route: routes[0], calls, peers, descriptors };
 }
 
 /** A stand-in IncomingMessage with an optionally scheduled body. */
@@ -226,7 +229,8 @@ function response() {
 async function call(handler, options) {
   const req = request(options);
   const res = response();
-  await handler(req, res);
+  const peer = 'peer' in options ? options.peer : { principal: { kind: 'owner' } };
+  await handler(req, res, peer);
   let json;
   try {
     json = JSON.parse(res.body);
@@ -285,11 +289,24 @@ test('profile is inferred from the Loader base URL when DSH_PROFILE is absent', 
   assert.match(result.json.configPath, /\/profiles\/web\/plugins-bridge\.json$/u);
 });
 
-test('management routes require the authenticated DSH browser session', async () => {
-  const { handler } = fakeHost({ managementRejection: 401 });
-  const denied = await call(handler, {});
-  assert.equal(denied.status, 401);
-  assert.equal(denied.json.error.code, 'unauthorized');
+test('route admission requires the owner browser session only for management paths', () => {
+  const { route } = fakeHost();
+  const policy = (path) => route.auth({ url: new URL(path, 'http://127.0.0.1:3080') });
+  assert.equal(policy('/plugins-bridge/api/state'), 'required');
+  assert.equal(policy('/plugins-bridge/api/config'), 'required');
+  assert.equal(policy('/plugins-bridge/v1/plugins'), 'anonymous');
+  assert.equal(policy('/plugins-bridge/v1/http/plugins-bridge/api/state'), 'anonymous');
+});
+
+test('management routes require the local owner peer', async () => {
+  const { handler } = fakeHost();
+  const missing = await call(handler, { peer: undefined });
+  assert.equal(missing.status, 403);
+  assert.equal(missing.json.error.code, 'owner-required');
+
+  const viewer = await call(handler, { peer: { principal: { kind: 'share-viewer' } } });
+  assert.equal(viewer.status, 403);
+  assert.equal(viewer.json.error.code, 'owner-required');
 });
 
 test('non-loopback requests are refused before routing', async () => {
@@ -459,11 +476,13 @@ test('exposed HTTP route groups are listed and proxied', async () => {
   assert.equal(prefixed.status, 200);
   assert.equal(prefixed.json.source, 'mcp');
   assert.equal(prefixed.json.url, '/mcp-manager-plus/servers?lang=en');
+  assert.equal(prefixed.json.peer, 'owner');
 
   const exact = await call(handler, { url: '/plugins-bridge/v1/http/dsh-session-manager/stats', headers });
   assert.equal(exact.status, 200);
   assert.equal(exact.json.source, 'session-stats');
   assert.equal(exact.json.url, '/dsh-session-manager/stats');
+  assert.equal(exact.json.peer, 'owner');
 
   const withBody = await call(handler, {
     method: 'POST',
@@ -474,6 +493,34 @@ test('exposed HTTP route groups are listed and proxied', async () => {
   assert.equal(withBody.status, 200);
   assert.equal(withBody.json.url, '/dsh-session-manager/delete');
   assert.equal(withBody.json.body, '{"id":"session-1"}');
+});
+
+test('a target route that explicitly denies all requests stays denied', async () => {
+  const { handler } = fakeHost({
+    extraRoutes: [{
+      kind: 'exact',
+      path: '/dsh-session-manager/blocked',
+      auth: 'deny',
+      handler: echoRoute({ source: 'blocked' }),
+    }],
+  });
+  const initial = await call(handler, {});
+  const token = initial.json.token;
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const saved = await call(handler, {
+    method: 'POST',
+    url: '/plugins-bridge/api/config',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ exposedRoutes: ['dsh-session-manager'] }),
+  });
+  assert.equal(saved.status, 200);
+
+  const denied = await call(handler, {
+    url: '/plugins-bridge/v1/http/dsh-session-manager/blocked',
+    headers,
+  });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.json.error.code, 'route-denied');
 });
 
 test('unexposed routes, recursive routes, and missing route paths are rejected', async () => {

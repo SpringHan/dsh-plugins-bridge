@@ -7,7 +7,7 @@ Two prefixes serve different callers:
 
 | Prefix | Caller | Authentication |
 |---|---|---|
-| `/plugins-bridge/api` | the Settings page in the DSH Web UI | loopback + authenticated DSH browser session |
+| `/plugins-bridge/api` | the Settings page in the DSH Web UI | loopback + WebServer admission + owner DSH browser session |
 | `/plugins-bridge/v1` | external editors and scripts | loopback + bearer token |
 
 Every response is `application/json; charset=utf-8` with
@@ -305,8 +305,10 @@ selectable only after "Show DSH built-in routes" is enabled in Settings.
 Forwards the request to the matching registered route after checking that the
 group is selected. The method, headers, request body, and response are passed
 through unchanged; only `req.url` is rewritten to the target path. The target
-route's own checks still run — loopback, method, body, and (when it uses
-`ctx.connection.requestRejection`) the DSH browser session.
+handler still runs its own method and body checks. DSH's WebServer admission is
+not re-run: the bridge bearer token and the selected route group authorize the
+call, and the handler receives an owner peer. A route whose `auth` is an explicit
+`deny` (or a selector that returns/throws `deny`) is refused.
 
 ```sh
 # Session Manager (exact routes)
@@ -330,10 +332,10 @@ server. Upgrade (WebSocket) routes are not proxied.
 | `recursive-route` | 403 | The target is the bridge's own `/plugins-bridge` prefix. |
 | `missing-route-path` | 400 | `/v1/http` was called without a target path. |
 | `route-not-found` | 404 | No registered route matches the target path. |
+| `route-denied` | 403 | The target route's `auth` policy explicitly denies access. |
 
-If the target route itself returns an error (401 for a missing browser session,
-405 for a method mismatch, 400 for its own body validation), that response is
-passed through unchanged.
+If the target handler itself returns an error (405 for a method mismatch, 400 for
+its own body validation), that response is passed through unchanged.
 
 ### Agent tools
 
@@ -393,9 +395,12 @@ browser answerer. Tool calls have a 10-minute budget.
 ## Management API (`/api`)
 
 The Settings page uses these routes. They require loopback **and** the
-authenticated DSH browser session — the same signed cookie that protects the
-Web UI — because they return the bearer token and can invoke endpoints. They are
-not an external API; use `/v1` from editors and scripts.
+authenticated DSH browser owner session — the same signed cookie that protects
+the Web UI — because they return the bearer token and can invoke endpoints. The
+WebServer route is registered with `auth: 'required'`, so DSH performs the
+Host/Origin and cookie admission before the handler runs; the handler additionally
+requires the admitted peer's principal to be `owner`, so a LiveShare viewer
+session is refused.
 
 They are documented here because they are useful for debugging an authenticated
 page and for building another in-app UI.
@@ -424,9 +429,10 @@ is the new state. `exposedRoutes` holds route-group ids from `GET /v1/routes`.
 Regenerating the token immediately revokes old clients.
 
 Writes require `content-type: application/json`; a browser `Origin` must match
-the request `Host`. A request without the DSH browser cookie receives
-`401 unauthorized`; a cross-site or untrusted authority receives
-`403 forbidden`.
+the request `Host`. A request without the DSH browser cookie receives DSH's
+`401 unauthorized`; a cross-site or untrusted authority receives its
+`403 forbidden`. A valid non-owner browser peer receives
+`403 owner-required` from the bridge.
 
 ## Editor examples
 

@@ -7,7 +7,7 @@
  *
  * Two prefixes, one loopback listener:
  *
- *   /plugins-bridge/api  management: loopback + same-origin only, no token
+ *   /plugins-bridge/api  management: loopback + owner browser session, no token
  *   /plugins-bridge/v1   external:   loopback + bearer token
  *
  * The bridge owns no second plugin registry. Every request projects the live
@@ -455,7 +455,7 @@ function activate(ctx) {
    * @param req - incoming request.
    * @param res - server response.
    */
-  const handle = async (req, res) => {
+  const handle = async (req, res, peer) => {
     if (!isLoopbackRequest(req)) {
       sendError(res, 403, 'loopback-only', 'the plugins bridge only answers requests from this machine');
       return;
@@ -465,7 +465,7 @@ function activate(ctx) {
     const lang = languageFrom(url);
     try {
       if (path === MANAGEMENT_PREFIX || path.startsWith(`${MANAGEMENT_PREFIX}/`)) {
-        await handleManagement(req, res, url, path, lang);
+        await handleManagement(req, res, url, path, lang, peer);
         return;
       }
       if (path === EXTERNAL_PREFIX || path.startsWith(`${EXTERNAL_PREFIX}/`)) {
@@ -493,29 +493,29 @@ function activate(ctx) {
     }
   };
 
-  /** Management routes: browser settings page, loopback + authenticated browser session. */
-  const handleManagement = async (req, res, url, path, lang) => {
+  /**
+   * Management routes: browser settings page.
+   *
+   * The WebServer admits `/plugins-bridge/api` with `auth: 'required'` before
+   * dispatch, so `peer` is the authenticated browser session. Reading the
+   * bearer token and changing configuration is owner-only; a LiveShare viewer
+   * peer must not reach it.
+   *
+   * @param req - incoming request.
+   * @param res - server response.
+   * @param url - parsed request URL.
+   * @param path - request pathname.
+   * @param lang - display language.
+   * @param peer - admitted DSH peer for this request.
+   */
+  const handleManagement = async (req, res, url, path, lang, peer) => {
     const route = path.slice(MANAGEMENT_PREFIX.length) || '/';
     const method = req.method ?? 'GET';
     // The management page returns the bearer token and can invoke endpoints,
-    // so loopback alone is not enough: require the same signed DSH browser
-    // session that protects the Web UI itself. Local processes without that
-    // cookie must use /v1 and the token.
-    let rejection;
-    try {
-      rejection = ctx.connection.requestRejection({ headers: req.headers });
-    } catch {
-      rejection = 403;
-    }
-    if (rejection !== undefined) {
-      sendError(
-        res,
-        rejection,
-        rejection === 403 ? 'forbidden' : 'unauthorized',
-        rejection === 403
-          ? 'management requests must come from a trusted DSH origin'
-          : 'the authenticated DSH browser session is required',
-      );
+    // so loopback alone is not enough. The route admission supplies the signed
+    // DSH browser session; only the local owner may use it.
+    if (peer === undefined || peer.principal?.kind !== 'owner') {
+      sendError(res, 403, 'owner-required', 'management requests require the local owner session');
       return;
     }
     if (method === 'POST' && !isSameOriginRequest(req)) {
@@ -592,12 +592,42 @@ function activate(ctx) {
     if (route === undefined || routeSegment(route.path) !== segment) {
       throw httpError(404, 'route-not-found', `no registered route matches ${JSON.stringify(targetPath)}`, 'path');
     }
+    // The bridge token replaces the target route's HTTP admission, but never
+    // its explicit deny policy. A selector gets the target URL, not the
+    // bridge's external one.
+    let policy;
+    try {
+      policy = typeof route.auth === 'function'
+        ? route.auth({
+            headers: req.headers,
+            method: req.method,
+            url: new URL(`${targetPath}${url.search}`, url),
+            transport: 'http',
+          })
+        : route.auth;
+    } catch {
+      policy = 'deny';
+    }
+    if (policy === 'deny') {
+      throw httpError(403, 'route-denied', `route ${JSON.stringify(route.path)} denies all requests`, 'path');
+    }
+    // DSH 0.3 hands route handlers the admitted Peer. The bridge is a trusted
+    // in-process caller whose external request was already authenticated by
+    // the bearer token and the selected route-group allowlist, so forward an
+    // owner Peer instead of an unauthenticated request.
+    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' });
     const originalUrl = req.url;
     req.url = `${targetPath}${url.search}`;
     try {
-      await route.handler(req, res);
+      await route.handler(req, res, peer);
     } finally {
       req.url = originalUrl;
+      try {
+        await peer.dispose();
+      } catch {
+        // Peer disposal is connection-lifetime cleanup; a failure here must not
+        // replace the request outcome.
+      }
     }
   };
 
@@ -766,7 +796,20 @@ function activate(ctx) {
 
   /** Register the one route and report the bridge is live. */
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'prefix', path: API_PREFIX, handler: handle }),
+    () => ctx.webServer.register({
+      kind: 'prefix',
+      path: API_PREFIX,
+      // DSH 0.3 requires every WebServer route to declare admission. The
+      // management UI must ride on the signed browser session; the external
+      // API authenticates its own bearer token and stays anonymous here.
+      auth: (request) => {
+        const pathname = request.url.pathname;
+        return pathname === MANAGEMENT_PREFIX || pathname.startsWith(`${MANAGEMENT_PREFIX}/`)
+          ? 'required'
+          : 'anonymous';
+      },
+      handler: handle,
+    }),
     'dsh-plugins-bridge: loopback API',
   );
   try {

@@ -248,16 +248,21 @@ ctx.webServer.register({ kind: 'prefix', path: '/plugins-bridge', handler })
 
 1. `isLoopbackRequest(req)`：根据 `req.socket.remoteAddress` 判断，支持 IPv4、
    IPv6、IPv4-mapped 的点分/十六进制写法与 zone id。失败 → 403。
-2. 管理路径：先用 `ctx.connection.requestRejection({headers})` 复用 DSH 自身的
-   Host/Origin 校验与签名浏览器 Cookie 认证；没有会话 → 401，不可信来源 → 403。
-   随后 POST 必须 `content-type: application/json`（强制浏览器预检）；有 `Origin`
+2. WebServer 路由准入（DSH 0.3）：注册时声明 `auth` 选择器，`/plugins-bridge/api`
+   为 `required`，复用 DSH 自身的 Host/Origin 校验与签名浏览器 Cookie 认证；
+   没有会话 → 401，不可信来源 → 403。路径进入 handler 后再要求
+   `peer.principal.kind === 'owner'`，LiveShare 等非 owner 会话 → 403
+   `owner-required`。随后 POST 必须 `content-type: application/json`（强制浏览器预检）；有 `Origin`
    时必须与 `Host` 完全一致。失败 → 403/415。
 3. 外部路径：`/v1` 与 `/v1/health` 之外，`config.enabled` 必须为真，且
-   bearer token 与配置常量时间比较。失败 → 503/401。
+   bearer token 与配置常量时间比较。失败 → 503/401。这些路径以 `auth: 'anonymous'`
+   注册，因此无需浏览器会话，但仍经过 DSH 的 Host/Origin 来源栅栏与回环检查。
 4. 业务校验：包是否在白名单、端点是否存在、是否流式、参数是否对象。
 5. HTTP 路由代理：目标路径的首段必须在 `exposedRoutes` 中；目标必须是已注册路由
-   （exact 优先、最长前缀）；禁止代理 `/plugins-bridge` 自身。目标路由随后执行它
-   自己的鉴权、方法与请求体检查。
+   （exact 优先、最长前缀）；禁止代理 `/plugins-bridge` 自身。先求值目标路由的
+   `auth` 策略，显式 `deny` → 403 `route-denied`，选择器抛错也按拒绝处理。
+   `required`/`anonymous` 的 HTTP 准入不重复执行：桥接令牌与 `exposedRoutes`
+   白名单就是外部调用的授权边界；目标 handler 仍执行它自己的方法与请求体检查。
 
 ### 6.3 请求与响应
 
@@ -319,8 +324,10 @@ ANY /v1/http/<group>/<path>
   → ctx.webServer.exact / prefixes 查找同一套 exact → longest-prefix 路由
   → 校验 routeSegment(route.path) === group
   → 保存 req.url，改写为目标 path + 原 query
-  → await route.handler(req, res)   // body、method、headers、响应所有权保持原样
-  → finally 恢复 req.url
+  → 求值 route.auth，只有显式 deny（或选择器抛错）才拒绝
+  → 创建 owner peer（桥接已用 Bearer 令牌认证外部调用）
+  → await route.handler(req, res, peer)   // body、method、headers、响应所有权保持原样
+  → finally 恢复 req.url 并释放 peer
 ```
 
 选择直接调用目标 handler，而不是发起内部 HTTP 请求，原因：
@@ -328,9 +335,12 @@ ANY /v1/http/<group>/<path>
 - 请求体是单次流；内部转发需要重新编码/解码，容易破坏插件自定义格式（multipart、
   原始文本）。
 - 目标 handler 拥有完整响应生命周期（包括 SSE/长连接）。
-- 目标路由自身的回环、浏览器会话、方法、请求体检查仍然执行；桥接令牌不替代它们。
+- 目标 handler 自己的方法、请求体检查仍然执行；DSH 0.3 的 WebServer 准入
+  （浏览器会话、Host/Origin）不重复执行，由桥接令牌与路由组白名单替代。
+- 显式 `auth: 'deny'` 的目标路由保持拒绝，桥接不会为了转发而绕过它。
 
-代价：目标路由仍可能因为缺少 DSH 浏览器 Cookie 而返回 401。设置页明确提示这一点。
+代价：目标路由无法区分调用来自浏览器还是桥接，都会看到 owner peer；被暴露的
+路由组因此获得与所有者同等的目标路由访问权，必须谨慎选择。
 
 ## 8. 设置页（Client 端）
 
@@ -383,11 +393,11 @@ window.__ModuleLoader__.load({
 |---|---|
 | 局域网其它主机访问 | 仅接受回环 socket；`dsh-host-webserver` 默认也绑定回环。 |
 | 本机其它用户/程序 | `/v1` 需要令牌；管理接口需要 DSH 签名浏览器 Cookie。配置文件 `0600`；令牌可重新生成。 |
-| 恶意网页 CSRF 管理接口 | 管理接口要求 DSH 浏览器会话；写请求强制 JSON content-type（触发预检）；Origin 与 Host 必须一致；无 CORS 头。 |
+| 恶意网页 CSRF 管理接口 | WebServer 准入要求 DSH 浏览器会话，handler 再要求 owner peer；写请求强制 JSON content-type（触发预检）；Origin 与 Host 必须一致；无 CORS 头。 |
 | 恶意网页读取外部接口 | 无 CORS 头，浏览器无法读取；令牌也不在页面 URL 中。 |
 | 越权调用未选插件 | 每次调用都校验 `exposedPackages`，并核对描述符真实包名。 |
 | 越权代理未选 HTTP 路由 | 每次调用都校验 `exposedRoutes` 与目标路径首段；禁止代理桥接自身。 |
-| 目标路由鉴权被绕过 | 直接调用目标 handler，保留其回环/会话/方法/请求体检查；不注入浏览器 Cookie。 |
+| 目标路由鉴权被绕过 | 路由组必须显式选择；显式 `deny` 策略保留；目标 handler 的方法/请求体检查保留。DSH 0.3 的 WebServer 会话准入由桥接令牌替代，不做二次认证。 |
 | 结果不可序列化/过大 | 有界 `safeJson`；请求体 8 MiB 上限；调用超时。 |
 | 令牌泄漏 | 设置页默认遮罩；文档提示不要提交；可一键重新生成。 |
 
@@ -404,7 +414,8 @@ window.__ModuleLoader__.load({
 - HTTP 路由发现依赖 WebServer 的 `exact` / `prefixes` 运行时字段；改名则退化为无路由。
 - HTTP 路由归属按路径首段启发式匹配；未匹配组只能通过“显示 DSH 内置路由”手动选择。
 - 仅代理 HTTP 路由，不代理 Upgrade/WebSocket 路由。
-- 目标路由若要求 DSH 浏览器会话，外部调用会得到目标自己的 401；桥接不注入会话。
+- 目标路由的 WebServer 会话准入不会为外部调用重复执行；桥接令牌通过后以 owner
+  peer 直接调用 handler。需要阻止外部访问的路由只能用 `auth: 'deny'`。
 - 包/路由组级白名单，没有接口级或参数级策略。
 - Agent 工具无插件归属。
 - 无调用审计日志、无速率限制、无 OpenAPI 文档生成。
@@ -432,7 +443,8 @@ window.__ModuleLoader__.load({
   公开健康检查、401、配置保存、真实调用路径（伪 Gateway）、未暴露/流式/未知端点、
   包名省略、跨源管理写、工具开关与执行、405/404、完整 schema 详情；以及路由组
   发现/配置、`/v1/routes`、`/v1/http` 的 exact/前缀转发、请求体透传、未选/递归/
-  缺路径拒绝。
+  缺路径拒绝、WebServer `auth` 选择器、owner peer 限制、目标路由显式 `deny`
+  与转发时传入 owner peer。
 
 实际运行环境验证（2026-10-29，Web profile）：
 
@@ -455,14 +467,28 @@ window.__ModuleLoader__.load({
 - 设置页的 `settings.section` occupant `plugins-bridge` 处于 active；插件清单返回
   了本插件的中英文标题、描述与 SVG 图标；Client 端新增的路由卡片需要刷新页面后
   才会加载新 bundle；
-- 管理接口的 `requestRejection` 浏览器会话校验与拒绝路径由伪 Host 测试覆盖，
-  并已在运行实例上确认无会话时返回 401；实际页面点击流程尚未验证；
+- 管理接口的 WebServer 路由准入与 owner peer 限制由伪 Host 测试覆盖，并已在
+  运行实例上确认无会话时返回 401；实际页面点击流程尚未验证；
 - 视觉渲染（明暗主题、实际布局）尚未通过浏览器控制验证；本环境没有已认证的
   Web 浏览器控制通道。2026-10-29 根据用户提供的截图修复了顶部按钮换行、主按钮
   白底白字、保存位置和滚动问题（固定页脚 + 内部滚动内容区 + 子项禁止 flex 收缩）；
   修复后的实际渲染仍需用户刷新 Settings 页面确认。
 - 验证使用当前 profile 的配置路径 `$DSH_HOME/profiles/web/plugins-bridge.json`；
   早期实例写入的 `$DSH_HOME/plugins-bridge.json` 已不再读取。
+
+DSH 0.3.0-rc.2 适配验证（2026-12-15）：
+
+- DSH 0.2.2-rc.2 起移除了 `ctx.connection.requestRejection`；0.3 的 WebServer
+  路由默认要求 `auth: 'required'`，并在调用 handler 时传入已准入的 `peer`。
+  本插件改为注册 `auth` 选择器：管理路径 `required`、外部 API `anonymous`，
+  管理 handler 再要求 `peer.principal.kind === 'owner'`。
+- 代理目标 handler 现在收到一个新的 owner peer；显式 `auth: 'deny'` 仍拒绝。
+  因此目标路由的 WebServer 会话准入不再二次执行，桥接令牌成为外部调用的授权。
+- 61 个测试通过，`npm run check` 通过；通过 `plugin_manager` 禁用/启用热替换后，
+  运行实例 `/plugins-bridge/v1/health` 返回 200，`/plugins-bridge/api/state` 在无
+  浏览器会话时由 WebServer 返回 401，`/v1/plugins` 在无令牌时返回本插件的 401。
+- 本环境无法直接验证已认证浏览器里的设置页；需要用户刷新设置页确认恢复。
+- `package.json` 声明 `engines.dsh: "^0.3.0-rc.2"`，旧版 DSH 会拒绝加载该插件。
 
 ## 12. 文件职责速查
 
@@ -475,7 +501,7 @@ window.__ModuleLoader__.load({
 | `lib/http.js` | 回环/Origin/Bearer 判定、JSON 响应、请求体、`safeJson` |
 | `client.js` | 设置页、locale、草稿/保存、接口详情、样式 |
 | `cordis.patch.yml` | 向 profile 插入 `plugins-bridge` 行 |
-| `package.json` | bundle/client 声明、导出、文件清单 |
+| `package.json` | bundle/client 声明、导出、文件清单、`engines.dsh` 兼容范围 |
 | `docs/API.md` | 对外 HTTP 契约与编辑器示例 |
 
 ## 13. 关键设计决策
@@ -490,15 +516,18 @@ window.__ModuleLoader__.load({
    管理页需要在运行中即时修改，且不应触发插件重载；独立 JSON 文件支持原子写、
    首次令牌生成和损坏恢复，避免把秘密写进 `cordis.patch.yml`。
 4. **管理 API 与外部 API 分离。**
-   浏览器页面走管理前缀，并复用 DSH 的签名浏览器会话；外部程序走令牌前缀。两类
-   调用者的信任模型不同，混用会让页面必须持有管理令牌或让外部调用获得 CSRF 豁免。
-   仅凭回环地址不足以区分“本机用户”，因此管理接口不能只做回环检查。
+   浏览器页面走管理前缀，由 DSH WebServer 的 `required` 准入复用签名浏览器会话，
+   再要求 owner peer；外部程序走令牌前缀，路由声明为 `anonymous` 并自行校验
+   Bearer 令牌。两类调用者的信任模型不同，混用会让页面必须持有管理令牌或让外部
+   调用获得 CSRF 豁免。仅凭回环地址不足以区分“本机用户”，因此管理接口不能只做
+   回环检查。
 5. **工具能力整体开关。**
    在无法准确归属的前提下，逐插件选择工具会造成错误承诺；整体开关 + 可选
    `agentId` 是诚实且可用的折中。
 6. **在 Typert 之外增加 HTTP 路由适配。**
    社区插件大量使用自定义 HTTP 路由；只做 Typert 会让设置页只剩官方插件。路由组
-   适配让这些插件可见、可选，同时保留目标路由自身的鉴权。读取 WebServer 私有 Map
+   适配让这些插件可见、可选；桥接令牌是外部调用的授权边界，目标路由的显式
+   `deny` 保留，但其 WebServer 会话准入不再重复执行。读取 WebServer 私有 Map
    是刻意接受的风险，已用类型/形状守卫与降级处理控制。
 7. **自包含 Client UI。**
    只依赖 `react` 与 `settings.section`，不导入产品内部组件，降低 DSH 版本升级

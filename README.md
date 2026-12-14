@@ -22,7 +22,7 @@ English | [中文](README.zh.md)
 |---|---|
 | **Plugin APIs** | Every unary `@Remote` method of a selected package, discovered at request time from the same generated reflection the Web UI uses. Grouped by npm package, with parameter/result JSON Schemas, descriptions, and `agentId` requirements. |
 | **Plugin information** | Loader entry ids, module specifiers, fiber phase, enablement, package version, and display metadata for every installed plugin. |
-| **Plugin HTTP routes** | Route groups registered on `dsh-host-webserver` by plugins that do not expose a Typert API (a session manager or MCP manager, for example). Selected groups are proxied under `/v1/http/...`; the target route's own checks still apply. |
+| **Plugin HTTP routes** | Route groups registered on `dsh-host-webserver` by plugins that do not expose a Typert API (a session manager or MCP manager, for example). Selected groups are proxied under `/v1/http/...`; the bridge token authorizes the call and the target handler receives an owner peer. A target route that explicitly denies all requests stays denied. |
 | **Agent tools** (optional) | The Host's model-facing tools (`read`, `grep`, `subagent`, MCP tools, …), listed and invoked through `ctx.tools`, optionally scoped to a live session. |
 
 Packages without generated Typert reflection contribute no Typert API; they
@@ -39,14 +39,16 @@ routes from the live web-server route tables, attributes them to the plugin
 package, and shows them under **Plugin HTTP routes** in Settings. Select the
 route group there; its paths become callable under `/v1/http/<group>/...`.
 
-Route attribution is best-effort and the target route keeps its own
-authorization. A route that requires the DSH browser session will reject an
-external editor call; routes that only require loopback (the common case for
-these management plugins) work with the bridge token.
+Route attribution is best-effort. Selecting a route group makes its handlers
+callable with the bridge bearer token; DSH's WebServer session admission is not
+repeated for that external call, so only routes with an explicit `auth: 'deny'`
+are refused. Choose route groups as carefully as you choose packages.
 
 ## Requirements
 
 - DeepSeek Harness **Web** profile (desktop is intentionally out of scope).
+- DeepSeek Harness `0.3.0-rc.2` or newer within `0.3.x` (the manifest declares
+  `engines.dsh: "^0.3.0-rc.2"` and uses the 0.3 route `auth` contract).
 - `@deepseek-ai/dsh-host-webserver`, `typert`, `typertGateway`, `connection`,
   `loader`, `tools`, and `agents` services — all part of the shipped Web
   composition.
@@ -139,17 +141,19 @@ Full route reference, error codes, and editor examples:
 - **Explicit allowlist.** Only packages and route groups selected in Settings
   can be invoked. Both allowlists are enforced on every call, not just during
   discovery.
-- **Target route auth.** A proxied HTTP route still runs its own loopback,
-  session, method, and body checks. The bridge token never replaces those.
+- **Target route auth.** A proxied HTTP route still runs its own method and body
+  checks. The bridge token and the selected route group replace DSH's WebServer
+  session admission; an explicit `deny` policy is refused.
 - **Owner authority.** Calls run through `ctx.typertGateway` with an
   `owner` peer — the same authority the browser UI has. Exposing a package
   grants exactly its Remote API, including destructive methods, to any local
   program with the token.
-- **Authenticated management API.** `/plugins-bridge/api` requires a valid
-  signed DSH browser-session cookie in addition to loopback, so a local process
-  without that session cannot read the token or invoke through the management
-  routes. Writes also require `content-type: application/json` and an `Origin`
-  matching `Host`.
+- **Authenticated management API.** `/plugins-bridge/api` is admitted by DSH's
+  WebServer with `auth: 'required'`, so it requires a valid signed DSH
+  browser-session cookie in addition to loopback; the bridge then requires the
+  session's peer to be the local `owner`. A local process without that session
+  cannot read the token or invoke through the management routes. Writes also
+  require `content-type: application/json` and an `Origin` matching `Host`.
 - **No CORS headers.** Browser pages from other origins cannot read responses.
 - **Two trust boundaries.** The browser settings page uses the management
   prefix; external programs use `/v1` with the bearer token. Neither prefix
@@ -202,8 +206,9 @@ Editing the file by hand takes effect on the next plugin reload.
   not proxied.
 - **Route attribution is heuristic.** A route group is matched to a package by
   its top-level path segment. Unmatched groups are listed as DSH built-in and
-  hidden until "Show DSH built-in routes" is on. Routes that require a browser
-  session reject external calls — the target's authorization is not bypassed.
+  hidden until "Show DSH built-in routes" is on. An exposed route group is called
+  with an owner peer and the bridge token; DSH's WebServer session admission is
+  not repeated. Only explicit `auth: 'deny'` routes stay refused.
 - **Tool approvals still apply.** A tool that needs interactive approval can
   fail when no browser answerer is available.
 - **Web only.** Desktop uses a different transport and is out of scope.
@@ -218,8 +223,9 @@ npm run check     # syntax-check the host and client modules
 The tests cover configuration parsing/persistence, loopback and origin
 classification, manifest and display resources, route-table discovery and
 attribution, JSON-safe result projection, catalog merging, HTTP routing, bearer
-auth, management-session rejection, Remote invocation, HTTP route proxying, and
-agent-tool execution against a fake Cordis context. They do not boot DSH.
+auth, route admission and owner-peer checks, Remote invocation, HTTP route
+proxying, and agent-tool execution against a fake Cordis context. They do not
+boot DSH.
 
 Host code is loaded once per module generation. After editing `index.js` or
 `lib/*`, reload the plugin or restart `dsh web`; HMR does not replace an

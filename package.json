@@ -28,6 +28,9 @@
     "test": "node --test test/*.test.js",
     "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/catalog.js && node --check lib/routes.js && node --check lib/http.js"
   },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
