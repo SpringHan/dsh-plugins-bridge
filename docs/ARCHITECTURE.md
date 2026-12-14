@@ -82,6 +82,11 @@ export function apply(ctx) {
 4. 用 `ctx.effect(() => ctx.webServer.register(...))` 注册唯一的
    `/plugins-bridge` 前缀路由。
 
+`index.js` 在模块加载时读取本包 `package.json` 的 `version`，作为
+`BRIDGE_INFO.version`（`/v1/health`、`/v1` 发现与管理状态返回的 `bridge.version`）。
+`package.json` 是版本号的唯一来源；修改后重载插件或重启进程才会重新读入，Link
+安装方式不需要重新安装。
+
 ## 4. 插件目录与 API 投影
 
 目录不是缓存，也不是第二份注册表：**每个请求都从运行中的 Host 重建**。
@@ -538,6 +543,9 @@ DSH 0.3.0-rc.2 适配验证（2026-12-15）：
 - **Host 端代码修改需要重载插件或重启 Web 进程。** 当前 profile 的 HMR 不会替换
   已加载的 Host 模块；安装新 bundle 会激活，但替换同一个包的 JS 需要新的模块
   代际。
+- **修改 `package.json` 的版本号**：profile 使用 `link:` 依赖时不需要重装，但
+  `BRIDGE_INFO.version` 只在 Host 模块加载时读取一次，已运行进程需重载或重启才能
+  反映新版本；DSH 插件页面刷新后即可从新的 `package.json` 读取版本。
 - **Client 端修改**由 `dsh-client-modules` 提供 bundle 路由；开发时需确认页面
   刷新后拿到新产物。仅“slot 已注册”不能证明新代码已渲染。
 - **修改配置格式**必须保留 `normalizeConfig` 的向后兼容：未知字段丢弃、版本号

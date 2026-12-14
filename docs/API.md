@@ -21,12 +21,12 @@ a non-loopback peer receives `403 loopback-only` before routing.
 #### `GET /plugins-bridge/v1`
 
 Public. Returns bridge identity, enablement, the authentication scheme, and the
-route list.
+route list. `bridge.version` is read from this package's `package.json`.
 
 ```json
 {
   "ok": true,
-  "bridge": { "name": "dsh-plugins-bridge", "version": "0.1.0", "apiVersion": 1 },
+  "bridge": { "name": "dsh-plugins-bridge", "version": "0.2.0", "apiVersion": 1 },
   "enabled": true,
   "authentication": "Bearer token in Authorization: Bearer <token>",
   "endpoints": {
@@ -80,7 +80,7 @@ entries are summaries; fetch `/plugin` for full parameter and result schemas.
 ```json
 {
   "ok": true,
-  "bridge": { "name": "dsh-plugins-bridge", "version": "0.1.0", "apiVersion": 1 },
+  "bridge": { "name": "dsh-plugins-bridge", "version": "0.2.0", "apiVersion": 1 },
   "plugins": [
     {
       "package": "@deepseek-ai/dsh-commands",

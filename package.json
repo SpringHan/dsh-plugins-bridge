@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugins-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Local HTTP bridge that exposes selected DeepSeek Harness plugin APIs and agent tools to external editors such as Emacs and Vim.",

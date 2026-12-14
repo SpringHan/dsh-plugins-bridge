@@ -18,6 +18,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 import { buildCatalog, hasEndpoints, summarizeEndpoint } from './lib/catalog.js';
 import { buildRouteGroups, collectRoutes, findRoute, isThirdPartyPackage, routeSegment } from './lib/routes.js';
@@ -49,10 +50,12 @@ const API_PREFIX = '/plugins-bridge';
 const MANAGEMENT_PREFIX = `${API_PREFIX}/api`;
 /** External API prefix (editors; bearer token). */
 const EXTERNAL_PREFIX = `${API_PREFIX}/v1`;
+/** Version reported by the bridge, read from the package manifest. */
+const PACKAGE_VERSION = readPackageVersion();
 /** Stable identity returned by discovery routes. */
 const BRIDGE_INFO = Object.freeze({
   name: 'dsh-plugins-bridge',
-  version: '0.1.0',
+  version: PACKAGE_VERSION,
   apiVersion: 1,
 });
 /** Cooperative ceiling for one Remote call. */
@@ -66,6 +69,20 @@ const LANGUAGE_IDS = new Set(['zh', 'en']);
 
 /** Host services the bridge needs; all are core to the shipped Web profile. */
 export const inject = [];
+
+/**
+ * Read this package's version from its manifest, so `package.json` remains the
+ * single source of truth.
+ * @returns the manifest version, or `unknown` when it cannot be read.
+ */
+function readPackageVersion() {
+  try {
+    const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+    return typeof manifest.version === 'string' && manifest.version !== '' ? manifest.version : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 /**
  * Plugin entry point.

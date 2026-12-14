@@ -322,6 +322,8 @@ test('health is public, data routes require the token', async () => {
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.enabled, true);
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(health.json.bridge.version, manifest.version);
 
   const denied = await call(handler, { url: '/plugins-bridge/v1/plugins' });
   assert.equal(denied.status, 401);
